@@ -1166,6 +1166,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     },
                 )]),
                 volumes: HashMap::new(),
+                ..Default::default()
             };
 
             let temp_base = std::env::temp_dir().join("devcontainer-zed");
@@ -1265,6 +1266,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                         },
                     )]),
                     volumes: HashMap::new(),
+                    ..Default::default()
                 };
 
                 let temp_base = std::env::temp_dir().join("devcontainer-zed");
@@ -1318,7 +1320,12 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         let network_mode = main_service.network_mode.as_ref();
         let network_mode_service = network_mode.and_then(|mode| mode.strip_prefix("service:"));
         let runtime_override_file = self
-            .write_runtime_override_file(&main_service_name, network_mode_service, resources)
+            .write_runtime_override_file(
+                &main_service_name,
+                network_mode_service,
+                resources,
+                &docker_compose_resources.config,
+            )
             .await?;
 
         docker_compose_resources.files.push(runtime_override_file);
@@ -1331,9 +1338,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         main_service_name: &str,
         network_mode_service: Option<&str>,
         resources: DockerBuildResources,
+        base_config: &DockerComposeConfig,
     ) -> Result<PathBuf, DevContainerError> {
-        let config =
-            self.build_runtime_override(main_service_name, network_mode_service, resources)?;
+        let config = self.build_runtime_override(
+            main_service_name,
+            network_mode_service,
+            resources,
+            base_config,
+        )?;
         let temp_base = std::env::temp_dir().join("devcontainer-zed");
         let config_location = temp_base.join("docker_compose_runtime.json");
 
@@ -1358,6 +1370,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         main_service_name: &str,
         network_mode_service: Option<&str>,
         resources: DockerBuildResources,
+        base_config: &DockerComposeConfig,
     ) -> Result<DockerComposeConfig, DevContainerError> {
         let mut runtime_labels = HashMap::new();
 
@@ -1495,31 +1508,25 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             for port in main_service_ports {
                 // If the main service uses a different service's network bridge, append to that service's ports instead
                 if let Some(network_service_name) = network_mode_service {
+                    let service_port =
+                        compose_port_publication(&port, network_service_name, base_config);
                     if let Some(service) = service_declarations.get_mut(network_service_name) {
-                        service.ports.push(DockerComposeServicePort {
-                            target: port.clone(),
-                            published: port,
-                            ..Default::default()
-                        });
+                        service.ports.push(service_port);
                     } else {
                         service_declarations.insert(
                             network_service_name.to_string(),
                             DockerComposeService {
-                                ports: vec![DockerComposeServicePort {
-                                    target: port.clone(),
-                                    published: port,
-                                    ..Default::default()
-                                }],
+                                ports: vec![service_port],
                                 ..Default::default()
                             },
                         );
                     }
                 } else {
-                    main_service.ports.push(DockerComposeServicePort {
-                        target: port.clone(),
-                        published: port,
-                        ..Default::default()
-                    });
+                    main_service.ports.push(compose_port_publication(
+                        &port,
+                        main_service_name,
+                        base_config,
+                    ));
                 }
             }
             let other_service_ports: Vec<(&str, &str)> = forward_ports
@@ -1541,21 +1548,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                 })
                 .collect();
             for (service_name, port) in other_service_ports {
+                let service_port = compose_port_publication(port, service_name, base_config);
                 if let Some(service) = service_declarations.get_mut(service_name) {
-                    service.ports.push(DockerComposeServicePort {
-                        target: port.to_string(),
-                        published: port.to_string(),
-                        ..Default::default()
-                    });
+                    service.ports.push(service_port);
                 } else {
                     service_declarations.insert(
                         service_name.to_string(),
                         DockerComposeService {
-                            ports: vec![DockerComposeServicePort {
-                                target: port.to_string(),
-                                published: port.to_string(),
-                                ..Default::default()
-                            }],
+                            ports: vec![service_port],
                             ..Default::default()
                         },
                     );
@@ -1568,6 +1568,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             name: None,
             services: service_declarations,
             volumes: config_volumes,
+            ..Default::default()
         };
 
         Ok(new_docker_compose_config)
@@ -2260,7 +2261,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             for port in forward_ports {
                 if let ForwardPort::Number(port_number) = port {
                     command.arg("-p");
-                    command.arg(format!("{port_number}:{port_number}"));
+                    command.arg(docker_port_publication(*port_number, run_args));
                 }
             }
         }
@@ -3331,6 +3332,74 @@ fn mount_definition_from_metadata(value: &serde_json_lenient::Value) -> Option<M
     }
 }
 
+const LOOPBACK_ADDRESS: &str = "127.0.0.1";
+
+/// Docker publishes a port without a host address on every interface, which exposes it to the
+/// local network. Bind to loopback instead, unless a custom network may lack IPv4.
+fn docker_port_publication(port: u16, run_args: &[String]) -> String {
+    if run_args.iter().any(|arg| arg.starts_with("--net")) {
+        log::warn!(
+            "Publishing dev container port {port} on all interfaces because of a custom network"
+        );
+        format!("{port}:{port}")
+    } else {
+        format!("{LOOPBACK_ADDRESS}:{port}:{port}")
+    }
+}
+
+/// The Compose counterpart of [`docker_port_publication`]. A port that the service already
+/// publishes on all interfaces stays that way, because Compose would keep both entries and the
+/// container could not start.
+fn compose_port_publication(
+    port: &str,
+    service_name: &str,
+    base_config: &DockerComposeConfig,
+) -> DockerComposeServicePort {
+    let has_custom_network = base_config
+        .networks
+        .iter()
+        .flat_map(HashMap::values)
+        .any(may_lack_ipv4);
+    // Compose omits services whose profile is inactive, so their ports are unknown.
+    let has_conflict = base_config
+        .services
+        .get(service_name)
+        .is_none_or(|service| {
+            service.ports.iter().any(|existing| {
+                existing.protocol.as_deref() != Some("udp")
+                    && matches!(existing.host_ip.as_deref(), None | Some("0.0.0.0" | "::"))
+                    && existing.published == port
+            })
+        });
+
+    let host_ip = if has_custom_network || has_conflict {
+        log::warn!(
+            "Publishing port {port} of service {service_name} on all interfaces because of a custom network or port configuration"
+        );
+        None
+    } else {
+        Some(LOOPBACK_ADDRESS.to_string())
+    };
+
+    DockerComposeServicePort {
+        target: port.to_string(),
+        published: port.to_string(),
+        host_ip,
+        ..Default::default()
+    }
+}
+
+/// Compose reports external networks without their address families.
+fn may_lack_ipv4(network: &serde_json_lenient::Value) -> bool {
+    let is_external = network
+        .get("external")
+        .is_some_and(|external| external.as_bool() != Some(false));
+    let is_ipv4_disabled = network
+        .get("enable_ipv4")
+        .is_some_and(|enable_ipv4| enable_ipv4.as_bool() == Some(false));
+    is_external || is_ipv4_disabled
+}
+
 fn escape_compose_interpolation(value: &str) -> String {
     value.replace('$', "$$")
 }
@@ -3483,15 +3552,15 @@ mod test {
         devcontainer_json::{FeatureOptions, LifecycleScript, MountDefinition},
         devcontainer_manifest::{
             ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
-            DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
-            extract_feature_id, find_primary_service, get_container_user_from_config,
-            get_remote_user_from_config, image_from_dockerfile, is_local_feature_ref,
-            resolve_compose_dockerfile,
+            DockerInspect, compose_port_publication, docker_port_publication,
+            dockerfile_inject_alias, escape_compose_interpolation, extract_feature_id,
+            find_primary_service, get_container_user_from_config, get_remote_user_from_config,
+            image_from_dockerfile, is_local_feature_ref, resolve_compose_dockerfile,
         },
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-            DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
-            DockerPs,
+            DockerComposeServicePort, DockerComposeVolume, DockerConfigLabels, DockerInspectConfig,
+            DockerInspectMount, DockerPs,
         },
         features::{DevContainerFeatureJson, FeatureManifest, FeatureOptionDefinition},
         oci::TokenResponse,
@@ -3755,7 +3824,8 @@ mod test {
         let (_, devcontainer_manifest) = init_default_devcontainer_manifest(
             cx,
             r#"{
-                    "name": "TODO"
+                    "name": "TODO",
+                    "forwardPorts": [3000]
                 }"#,
         )
         .await
@@ -3813,10 +3883,14 @@ mod test {
                 OsStr::new(&expected_local_folder_label),
                 OsStr::new("-l"),
                 OsStr::new(&expected_config_file_label),
+                OsStr::new("-l"),
+                OsStr::new(r#"devcontainer.metadata=[{"forwardPorts":[3000]}]"#),
                 OsStr::new("--cap-add"),
                 OsStr::new("SYS_PTRACE"),
                 OsStr::new("--security-opt"),
                 OsStr::new("seccomp=unconfined"),
+                OsStr::new("-p"),
+                OsStr::new("127.0.0.1:3000:3000"),
                 OsStr::new("--entrypoint"),
                 OsStr::new("/bin/sh"),
                 OsStr::new("mcr.microsoft.com/devcontainers/base:ubuntu"),
@@ -3833,6 +3907,51 @@ mod test {
                 OsStr::new("-"),
             ]
         )
+    }
+
+    #[test]
+    fn should_not_bind_docker_ports_to_loopback_on_custom_network() {
+        for (run_args, expected) in [
+            (vec!["--network", "devnet"], "9001:9001"),
+            (vec!["--net=devnet"], "9001:9001"),
+            (vec!["--cap-add=SYS_PTRACE"], "127.0.0.1:9001:9001"),
+        ] {
+            let run_args = run_args.into_iter().map(String::from).collect::<Vec<_>>();
+            assert_eq!(
+                docker_port_publication(9001, &run_args),
+                expected,
+                "{run_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_not_bind_compose_ports_to_loopback_when_it_could_conflict() {
+        let host_ip = |config: &str| {
+            let config: DockerComposeConfig = serde_json_lenient::from_str(config).unwrap();
+            compose_port_publication("3000", "app", &config).host_ip
+        };
+
+        for config in [
+            r#"{"services": {"app": {"ports": [{"target": 3000, "published": "3000"}]}}}"#,
+            r#"{"services": {"app": {"ports": [{"target": 3000, "published": "3000", "host_ip": "0.0.0.0"}]}}}"#,
+            r#"{"services": {}}"#,
+            r#"{"services": {"app": {}}, "networks": {"devnet": {"name": "devnet", "external": true}}}"#,
+            r#"{"services": {"app": {}}, "networks": {"default": {"enable_ipv4": false}}}"#,
+        ] {
+            assert_eq!(host_ip(config), None, "{config}");
+        }
+
+        for config in [
+            r#"{"services": {"app": {"ports": [{"target": 3000, "published": "3000", "host_ip": "127.0.0.1"}]}}}"#,
+            r#"{"services": {"app": {"ports": [{"target": 3000, "published": "3000", "protocol": "udp"}]}}}"#,
+            r#"{"services": {"app": {"ports": [{"target": 3000, "published": "3001"}]}}}"#,
+            r#"{"services": {"app": {}}, "networks": {"default": {"name": "project_default"}}}"#,
+            r#"{"services": {"app": {}}, "networks": {"default": null}}"#,
+            r#"{"services": {"app": {}}, "networks": null}"#,
+        ] {
+            assert_eq!(host_ip(config), Some("127.0.0.1".to_string()), "{config}");
+        }
     }
 
     #[gpui::test]
@@ -4042,7 +4161,7 @@ mod test {
         let (devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
 
         let runtime_override = devcontainer_manifest
-            .build_runtime_override("app", None, resources)
+            .build_runtime_override("app", None, resources, &DockerComposeConfig::default())
             .unwrap();
 
         let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
@@ -5359,7 +5478,15 @@ ENV DOCKER_BUILDKIT=1
         assert_eq!(app_service.volumes[0].target, "/var/lib/docker");
 
         let db_service = runtime_config.services.get("db").expect("db service");
-        assert_eq!(db_service.ports.len(), 3);
+        assert_eq!(
+            db_service.ports,
+            ["8083", "5432", "1234"].map(|port| DockerComposeServicePort {
+                target: port.to_string(),
+                published: port.to_string(),
+                host_ip: Some("127.0.0.1".to_string()),
+                ..Default::default()
+            })
+        );
 
         assert!(
             runtime_config
@@ -8073,6 +8200,7 @@ RUN echo $RUBY_VERSION2
                         "postgres-data".to_string(),
                         DockerComposeVolume::default(),
                     )]),
+                    ..Default::default()
                 }));
             }
             if config_files.len() == 1
@@ -8104,6 +8232,7 @@ RUN echo $RUBY_VERSION2
                         },
                     )]),
                     volumes: HashMap::new(),
+                    ..Default::default()
                 }));
             }
             if config_files.len() == 1

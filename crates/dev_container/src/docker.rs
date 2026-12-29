@@ -189,6 +189,8 @@ pub(crate) struct DockerComposeConfig {
     pub(crate) services: HashMap<String, DockerComposeService>,
     #[serde(default, deserialize_with = "deserialize_compose_top_level_volumes")]
     pub(crate) volumes: HashMap<String, DockerComposeVolume>,
+    #[serde(default, skip_serializing)]
+    pub(crate) networks: Option<HashMap<String, serde_json_lenient::Value>>,
 }
 
 pub(crate) struct Docker {
@@ -1213,6 +1215,13 @@ mod test {
                     name: Some("devcontainer_postgres-data".to_string()),
                 },
             )]),
+            networks: Some(HashMap::from([(
+                "default".to_string(),
+                serde_json_lenient::json!({
+                    "name": "devcontainer_default",
+                    "ipam": {}
+                }),
+            )])),
         };
 
         assert_eq!(docker_compose_config, expected_config);
